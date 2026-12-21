@@ -1,3 +1,20 @@
+# v0.10.0 · 20261221-01 · 2026-12-21 KST
+
+대상: main d00add7 기반 feature/v0.10.0-automation. 합성 자산으로 검증. 운영 배포 없음.
+
+| 검사 | PASS | FAIL | 확인 범위 |
+|---|---:|---:|---|
+| npm test | 97 | 0 | Worker 17, SW 4, v07 29, v08 12, beta2 13, v09 15, v010 7 |
+| npm run test:browser | 17 | 0 | 기존 모바일 2개 시나리오, browser-beta2 14건, 실제 PWA 1개 시나리오 |
+| npm run test:live | 7 | 0 | USD/KRW, 삼성전자, 에코프로비엠, AAPL, SPY, 국내 ETF 069500, KRW-BTC |
+
+- PASS: npm run check, git diff --check. 버전, 빌드, 로컬 Worker health 일치. 종목 검색은 저장소 목록 기준. 네트워크 실호출은 위 7건에 한정하며 최신 상장 목록 전체나 시세의 실시간성을 보증하지 않습니다.
+- PASS: KST 2월 28·29일, 4월 30일 지급 및 납입 순서·중복 방지. 현금/유동 은행 잔액과 고정자산, 원/비율 최소 현금, 납입 보호, 수수료, 부분체결, 날짜가 지난 계획 차단.
+- PASS: Chromium 390×844 터치 이동, 취소/확인/재실행, JSON·Excel 복원, 2억 원 근처 40만 원 변동 및 과거 0원 보존, 월 투자 자동 계산, 시세 응답 중 실제 체결 입력 유지, 가로 넘침 없음.
+- PASS: localhost에서 서비스 워커 등록 및 제어, 오프라인 재실행과 Excel 라이브러리 로드, 설정 저장. 업데이트 메시지 처리는 모의 SW 검사로 확인.
+- NOT TESTED: 실기기 Android/iPhone 설치, 운영 HTTPS에서 버전 간 전환, 결제·상업용 데이터 사용 권한. 과거 HTML 전용 단독 스크립트(data.cjs/ui.cjs)는 현행 테스트 명령에 포함되지 않습니다.
+- LIMITATION: 기기별 저장, 앱을 닫은 동안 자동 거래·백그라운드 기록 없음. 출시 전 실기기에서 기존 데이터 백업 후 동일 출처 업데이트를 점검하세요.
+
 # v0.9.0 검증 · 2026-11-06 KST
 
 - `npm run check`: PASS

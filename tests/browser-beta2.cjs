@@ -11,7 +11,7 @@ const fixture={version:4,config:{riskGroups:groups,risks:groups.map(g=>g.id),cas
  browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE||chromium.executablePath(),args:['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote','--single-process','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-software-rasterizer']});
  const page=await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true,serviceWorkers:'block'}),cdp=await page.context().newCDPSession(page),errors=[];
  page.on('pageerror',e=>errors.push(e.message));page.on('dialog',d=>d.accept());
- await page.route('**/api/**',r=>r.fulfill({contentType:'application/json',body:JSON.stringify({version:require('../package.json').version,build:'20260928-prod-02'})}));
+ await page.route('**/api/**',r=>r.fulfill({contentType:'application/json',body:JSON.stringify({version:require('../package.json').version,build:require('../package.json').build})}));
  await page.addInitScript(f=>{Object.defineProperty(navigator,'onLine',{get:()=>false});if(!sessionStorage.getItem('seeded')){localStorage.setItem('my-asset-hub-beta-v4',JSON.stringify(f));sessionStorage.setItem('seeded','1')}},fixture);
  await page.goto('http://127.0.0.1:'+server.address().port+'/');await page.waitForFunction(()=>window.AssetHub);
  const state=()=>page.evaluate(()=>AssetHub.getState());
@@ -43,6 +43,62 @@ const fixture={version:4,config:{riskGroups:groups,risks:groups.map(g=>g.id),cas
  });
  await test('JSON file export/import restores holdings, stable risks, recurring ledger and history',async()=>{const before=await state();await page.locator('#backup-btn').click();const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#export-btn').click()]);const text=fs.readFileSync(await download.path(),'utf8'),raw=JSON.parse(text);assert.deepEqual(raw.stocks,before.stocks);assert.deepEqual(raw.recurringApplied,before.recurringApplied);await page.locator('#import-file').setInputFiles({name:'test-backup.json',mimeType:'application/json',buffer:Buffer.from(text)});await page.locator('#apply-import').click();await page.reload();await page.waitForFunction(()=>window.AssetHub);const after=await state();for(const k of ['stocks','savings','cash','config','riskTargets','allocations','transactions','recurringApplied'])assert.deepEqual(after[k],before[k])});
  await test('cash editor uses live comma formatting and numeric persistence',async()=>{await openAssets();await page.locator('[data-edit="cash"]').click();await page.locator('#editor [name="balance"]').fill('1000000');assert.equal(await page.locator('#editor [name="balance"]').inputValue(),'1,000,000');await page.locator('#editor-form [type=submit]').click();assert.equal((await state()).cash.amount,1000000);await page.reload();await page.waitForFunction(()=>window.AssetHub);assert.equal((await state()).cash.amount,1000000)});
+ await test('2억 근처 추세: 최근 30일 축·터치·기간 변경, 과거 0원 기록 보존',async()=>{
+  await page.evaluate(()=>{
+    const s=AssetHub.getState(),now=Date.parse(Cashflow.kstDate(Date.now())+'T00:00:00Z');
+    s.stocks=[{...s.stocks[0],name:'삼성전자',ticker:'005930',foreign:false,price:80000,quantity:1200,buy:75000,buyKrw:75000,risk:'risk_2'}];
+    s.config.target=300000000;s.config.fx=1400;s.config.minCash=1000000;
+    s.config.salary.autoApply=false;s.config.riskGroups.forEach((g,i)=>s.riskTargets[g.id]=[0,55,0,45][i]);
+    s.cash.amount=4200000;s.savings=[{name:'정기 예금',type:'예금',id:'deposit',balance:100000000,amount:100000000,risk:'risk_4'}];
+    s.history=[{date:'2020-01-01',total:0},...Array.from({length:30},(_,i)=>({date:new Date(now-(29-i)*86400000).toISOString().slice(0,10),total:199800000+i*14000+Math.round(60000*Math.sin(i*1.5))}))];
+    localStorage.setItem(AssetHub.storageKey,JSON.stringify(s));
+  });
+  await page.reload();await page.waitForFunction(()=>window.AssetHub);
+  assert.equal(await page.locator('#trend-slider').getAttribute('max'),'29');
+  const ticks=await page.locator('.history-svg text').allTextContents();
+  assert(ticks[0].includes('19,9')&&ticks[0].endsWith('만원'),ticks[0]);
+  assert.equal(await page.locator('#point-value').textContent(),'200,200,000원');
+  if(process.env.HUB_SCREEN_DIR)await page.screenshot({path:path.join(process.env.HUB_SCREEN_DIR,'hub.png'),fullPage:true});
+  await page.locator('.history-svg').tap({position:{x:90,y:100}});
+  assert.notEqual(await page.locator('#point-value').textContent(),'200,200,000원');
+  await page.locator('[data-period="7"]').click();
+  assert.equal(await page.locator('#trend-slider').getAttribute('max'),'6');
+  await page.locator('[data-period="all"]').click();
+  assert.equal(await page.locator('#trend-slider').getAttribute('max'),'30');
+  assert.equal((await state()).history[0].total,0);
+  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ });
+ await test('금액 입력만으로 매수 계획 갱신, 빈칸과 탭 전환 시 이전 계획 제거',async()=>{
+  await page.locator('[data-tab=rebalance]').click();
+  await page.locator('#monthly-amount').fill('1000000');
+  assert.equal(await page.locator('#monthly-plan #start-fills').count(),1);
+  assert((await page.locator('#monthly-plan').innerText()).includes('960,000원'));
+  if(process.env.HUB_SCREEN_DIR)await page.screenshot({path:path.join(process.env.HUB_SCREEN_DIR,'month.png'),fullPage:true});
+  await page.locator('#monthly-amount').fill('');
+  assert.equal(await page.locator('#start-fills').count(),0);
+  await page.locator('#full-tab').click();
+  assert.equal(await page.locator('#plan-output #start-fills').count(),1);
+  await page.locator('#monthly-tab').click();
+  assert.equal(await page.locator('#monthly-plan #start-fills').count(),0);
+ });
+ await test('시세 응답 도중 체결 입력을 열어도 입력값과 계획 유지',async()=>{
+  const before=await state();
+  await page.locator('#monthly-amount').fill('1000000');
+  let release;
+  const gate=new Promise(resolve=>{release=resolve});
+  await page.route('**/api/fx',async route=>{await gate;await route.fulfill({json:{rate:1678,source:'test'}})});
+  await page.route('**/api/quote?*',route=>route.fulfill({json:{price:90000,currency:'KRW'}}));
+  await page.locator('#refresh-market').click();
+  await page.locator('#monthly-plan #start-fills').click();
+  await page.locator('[data-fill-qty]').fill('1');
+  release();
+  await page.waitForFunction(()=>!document.querySelector('#refresh-market').disabled);
+  assert.deepEqual(await state(),before);
+  await page.locator('#fills-form [type=submit]').click();
+  assert.equal((await state()).stocks[0].quantity,1201);
+  assert.equal((await state()).cash.amount,4120000);
+  assert.equal(await page.locator('#monthly-amount').inputValue(),'');
+ });
  await test('no mobile horizontal overflow or JS errors',async()=>{assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));assert.deepEqual(errors,[])});
  console.log(`${passed} independent mobile tests PASS`);
  }finally{await browser?.close();server.close()}
