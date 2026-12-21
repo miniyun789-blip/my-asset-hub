@@ -30,12 +30,19 @@ function calc(s){const stocks=s.stocks.map(x=>{const price=x.price==null?(x.fore
 // Both planners and actual fills use this same local funding order.
 function liquidSources(s){return [s.cash,...s.savings.filter(x=>x.liquidityType==='liquid').slice().sort((a,b)=>(a.displayOrder??0)-(b.displayOrder??0)||(a.id<b.id?-1:a.id>b.id?1:0))]}
 function liquidTotal(s){return liquidSources(s).reduce((sum,x)=>sum+(x.id==='cash'?x.amount:x.balance),0)}
-function applyLiquidDelta(s,delta){
+function reserveInfo(s,at=Date.now()){
+ const minimum=s.config.minCashMode==='percent'?calc(s).total*s.config.minCash/100:s.config.minCash;
+ const holds=root.Cashflow?.holds(s,at)||{};
+ const scheduled=Object.values(holds).reduce((a,b)=>a+b,0);
+ return {minimum,scheduled,holds,reserve:minimum+scheduled};
+}
+function applyLiquidDelta(s,delta,holds={}){
  const n=copy(s),movements=[];
  if(!Number.isFinite(delta))throw Error('현금성 자산 변동액 오류');
  if(delta>=0){n.cash.amount+=delta;if(delta)movements.push({id:'cash',amount:delta});}
  else{let remaining=-delta;if(remaining>liquidTotal(n)+1e-6)throw Error('유동 현금성 자산이 부족합니다.');
-  for(const x of liquidSources(n)){const key=x.id==='cash'?'amount':'balance',used=Math.min(x[key],remaining);if(used>0){x[key]-=used;remaining-=used;movements.push({id:x.id,amount:-used});}if(remaining<=1e-7)break;}
+  for(const x of liquidSources(n)){const key=x.id==='cash'?'amount':'balance',used=Math.min(Math.max(0,x[key]-(Object.hasOwn(holds,x.id)?holds[x.id]:0)),remaining);if(used>0){x[key]-=used;remaining-=used;movements.push({id:x.id,amount:-used});}if(remaining<=1e-7)break;}
+  if(remaining>1e-6)throw Error('자동 납입 예정액을 제외한 잔액이 부족합니다.');
  }
  return {state:n,movements};
 }
@@ -75,6 +82,7 @@ function plan(s,opt={}){
 }
 function execute(s,p,fills){
  if(p.fingerprint!==fingerprint(s))throw Error('계획 이후 자산/시세가 변경되었습니다. 다시 계산하세요.');
+ if(p.method==='risk-return'&&root.Cashflow&&root.Cashflow.kstDate(p.at)!==root.Cashflow.kstDate(Date.now()))throw Error('날짜가 바뀌었습니다. 자동 납입을 확인한 뒤 다시 계산하세요.');
  if(s.transactions.some(t=>t.id===p.id))throw Error('이미 반영된 계획입니다.');
  const n=copy(s),seen=new Set(),actual=[];let cash=liquidTotal(s)+(p.fromCash?0:p.contribution);
  for(const f of fills){if(seen.has(f.id))throw Error('중복 체결 항목');seen.add(f.id);const t=p.trades.find(x=>x.id===f.id);if(!t||!t.delta)throw Error('계획에 없는 거래');const quantity=number(f.quantity,'실제 수량'),price=number(f.price,'실제 가격',.00000001),fee=number(f.fee??0,'수수료');if(quantity>Math.abs(t.delta)+1e-8)throw Error('실제 수량은 추천수량 이하여야 합니다.');if(!t.crypto&&!Number.isInteger(quantity))throw Error('주식/ETF는 정수 수량입니다.');if(t.crypto&&Math.abs(quantity*1e8-Math.round(quantity*1e8))>.0001)throw Error('코인은 소수점 8자리까지 입력하세요.');if(quantity===0){if(fee)throw Error('미체결 거래의 수수료를 확인하세요.');continue}const side=t.delta<0?'sell':'buy',amount=quantity*price*(t.foreign?p.fx:1);actual.push({...t,quantity,price,fee,amount,side});}
@@ -82,14 +90,14 @@ function execute(s,p,fills){
  let bought=0;for(const t of actual.filter(x=>x.side==='buy')){const x=n.stocks.find(x=>x.id===t.id),cost=t.amount+t.fee;if(p.mode==='investment'&&bought+cost>p.contribution+1e-6)throw Error('신규 투자금 범위를 초과했습니다.');if(cost>cash+1e-6)throw Error('실제 체결 금액이 가용 현금을 초과합니다.');x.buyKrw=(x.buyKrw*x.quantity+cost)/(x.quantity+t.quantity);x.quantity=Number((x.quantity+t.quantity).toFixed(8));cash-=cost;bought+=cost;}
  if(cash<-.000001)throw Error('수수료를 포함한 현금이 부족합니다.');
  if(actual.some(x=>x.side==='buy')&&cash<p.minCash-.01)throw Error('최소 현금 유지 조건을 충족하지 못합니다.');
- const funded=applyLiquidDelta(n,Math.max(0,cash)-liquidTotal(s));n.cash=funded.state.cash;n.savings=funded.state.savings;const after=calc(n).total;const event={id:p.id,type:p.mode==='investment'?'monthly_investment':'rebalance',method:p.method,at:new Date().toISOString(),contribution:p.contribution,actualInvestment:bought,beforeTotal:p.beforeTotal,afterTotal:after,cashAfter:n.cash.amount,liquidAfter:liquidTotal(n),funding:funded.movements,trades:actual.map(x=>({id:x.id,name:x.name,ticker:x.ticker,side:x.side,quantity:x.quantity,price:x.price,currency:x.foreign?'USD':'KRW',fx:x.foreign?p.fx:1,fee:x.fee,amount:x.amount}))};n.transactions.push(event);if(p.contribution&&!p.fromCash)n.cashflows.push({id:p.id,at:event.at,amount:p.contribution,type:'contribution'});return n;
+ const funded=applyLiquidDelta(n,Math.max(0,cash)-liquidTotal(s),p.holds);n.cash=funded.state.cash;n.savings=funded.state.savings;const after=calc(n).total;const event={id:p.id,type:p.mode==='investment'?'monthly_investment':'rebalance',method:p.method,at:new Date().toISOString(),contribution:p.contribution,actualInvestment:bought,beforeTotal:p.beforeTotal,afterTotal:after,cashAfter:n.cash.amount,liquidAfter:liquidTotal(n),funding:funded.movements,trades:actual.map(x=>({id:x.id,name:x.name,ticker:x.ticker,side:x.side,quantity:x.quantity,price:x.price,currency:x.foreign?'USD':'KRW',fx:x.foreign?p.fx:1,fee:x.fee,amount:x.amount}))};n.transactions.push(event);if(p.contribution&&!p.fromCash)n.cashflows.push({id:p.id,at:event.at,amount:p.contribution,type:'contribution'});return n;
 }
 // Risk-only recommendation layer; legacy planner and shared actual-fill engine remain available.
 function riskPlan(s,opt={}){
  if(!validateTargets(s).step1)throw Error('리스크 목표 합계를 100%로 맞춰 주세요.');
  const mode=opt.mode==='investment'?'investment':'rebalance',c=calc(s),total=c.total;
  if(!(total>0))throw Error('자산을 먼저 등록하세요.');
- const reserve=s.config.minCashMode==='percent'?total*s.config.minCash/100:s.config.minCash;
+ const {reserve,holds}=reserveInfo(s);
  const contribution=mode==='investment'?number(opt.contribution,'이번 투자금'):0;
  const locked=new Set(opt.lockedIds||[]),excluded=new Set(opt.excluded||[]),skipped=new Set(opt.skipped||[]),preferred=opt.preferred||{};
  const rows=c.stocks.map(x=>{if(!(x.price>0)||x.quoteError)throw Error(x.name+': 시세를 갱신하세요.');if(!cryptoAsset(x)&&!Number.isInteger(x.quantity))throw Error(x.name+': 주식 수량을 확인하세요.');return {...x,unit:x.price*(x.foreign?s.config.fx:1),qty:x.quantity,crypto:cryptoAsset(x),ret:x.cost>0?(x.value-x.cost)/x.cost:Infinity}});
@@ -97,7 +105,7 @@ function riskPlan(s,opt={}){
  const groupValues=()=>Object.fromEntries(s.config.risks.map(r=>[r,items(projected).filter(x=>x.risk===r).reduce((a,x)=>a+x.value,0)]));
  const target=r=>total*(s.riskTargets[r]||0)/100;
  const lot=(x,value)=>x.crypto?Math.floor(Math.max(0,value/x.unit)*1e8)/1e8:Math.floor(Math.max(0,value/x.unit));
- const adjust=(x,qty)=>{x.qty=Number((x.qty+qty).toFixed(8));projected.stocks.find(y=>y.id===x.id).quantity=x.qty;projected=applyLiquidDelta(projected,-qty*x.unit).state;};
+ const adjust=(x,qty)=>{x.qty=Number((x.qty+qty).toFixed(8));projected.stocks.find(y=>y.id===x.id).quantity=x.qty;projected=applyLiquidDelta(projected,-qty*x.unit,holds).state;};
  if(mode==='rebalance')for(const r of s.config.risks){let excess=Math.max(0,groupValues()[r]-target(r));for(const x of rows.filter(x=>x.risk===r&&!locked.has(x.id)).sort((a,b)=>b.ret-a.ret||a.id.localeCompare(b.id))){
    // Selling into cash of the same group cannot correct that group's allocation.
    if(r===s.config.cashRiskId)break;
@@ -119,7 +127,7 @@ function riskPlan(s,opt={}){
   const candidates=rows.filter(x=>x.risk===g.r&&!excluded.has(x.id)&&!locked.has(x.id)).sort((a,b)=>(a.id===preferred[g.r]?-1:b.id===preferred[g.r]?1:0)||a.ret-b.ret||a.id.localeCompare(b.id));
   for(const x of candidates){const amount=Math.min(groupBudget,Math.max(0,liquidTotal(projected)-reserve),budget-spent);let qty=lot(x,amount);if(qty<=0)continue;
    // Check the actual deterministic funding sources, so a same-risk transfer is not called risk correction.
-   const trial=copy(projected);trial.stocks.find(y=>y.id===x.id).quantity+=qty;const funded=applyLiquidDelta(trial,-qty*x.unit).state;
+   const trial=copy(projected);trial.stocks.find(y=>y.id===x.id).quantity+=qty;const funded=applyLiquidDelta(trial,-qty*x.unit,holds).state;
    const before=groupValues(),after=Object.fromEntries(s.config.risks.map(r=>[r,items(funded).filter(y=>y.risk===r).reduce((a,y)=>a+y.value,0)]));
    const error=v=>s.config.risks.reduce((a,r)=>a+(v[r]-target(r))**2,0);
    if(error(after)>=error(before)-.0001)continue;
@@ -129,8 +137,8 @@ function riskPlan(s,opt={}){
  const after=groupValues();for(const r of s.config.risks){const immovable=c.banks.filter(x=>x.fixed&&x.risk===r).reduce((a,x)=>a+x.value,0)+rows.filter(x=>locked.has(x.id)&&x.risk===r).reduce((a,x)=>a+x.value,0);if(immovable>target(r)+.01)warnings.push((s.config.riskGroups.find(g=>g.id===r)?.label||r)+': 고정/수량 유지 자산 때문에 목표 달성 불가. 최소 가능 비중 '+(immovable/total*100).toFixed(1)+'%.');}
  if(sum===0)warnings.push('목표 대비 부족한 그룹에 매수 가능한 종목이 없습니다. 투자금은 현금으로 유지합니다.');
  const trades=rows.map(x=>({id:x.id,name:x.name,ticker:x.ticker,foreign:x.foreign,crypto:x.crypto,risk:x.risk,current:x.quantity,target:x.qty,delta:Number((x.qty-x.quantity).toFixed(8)),price:x.price,unit:x.unit,amount:Math.abs(x.qty-x.quantity)*x.unit,currentPct:x.value/total*100,targetPct:x.qty*x.unit/total*100,afterPct:x.qty*x.unit/total*100,returnPct:Number.isFinite(x.ret)?x.ret*100:null}));
- return {id:id(),mode,method:'risk-return',contribution,fromCash:true,minCash:reserve,fx:s.config.fx,at:new Date().toISOString(),fingerprint:fingerprint(s),beforeTotal:total,total,cashBefore:liquidTotal(s),cashAfter:liquidTotal(projected),trades,afterGroups:s.config.risks.map(r=>({id:r,before:items(s).filter(x=>x.risk===r).reduce((a,x)=>a+x.value,0)/total*100,after:after[r]/total*100,target:s.riskTargets[r]||0})),warnings,unused:mode==='investment'?Math.max(0,contribution-spent):0};
+ return {id:id(),mode,method:'risk-return',holds,contribution,fromCash:true,minCash:reserve,fx:s.config.fx,at:new Date().toISOString(),fingerprint:fingerprint(s),beforeTotal:total,total,cashBefore:liquidTotal(s),cashAfter:liquidTotal(projected),trades,afterGroups:s.config.risks.map(r=>({id:r,before:items(s).filter(x=>x.risk===r).reduce((a,x)=>a+x.value,0)/total*100,after:after[r]/total*100,target:s.riskTargets[r]||0})),warnings,unused:mode==='investment'?Math.max(0,contribution-spent):0};
 }
 
-root.Portfolio={riskPlan,labels,migrate,calc,items,validateTargets,distribute,renameRisks,plan,execute,fingerprint,liquidSources,liquidTotal};
+root.Portfolio={reserveInfo,riskPlan,labels,migrate,calc,items,validateTargets,distribute,renameRisks,plan,execute,fingerprint,liquidSources,liquidTotal};
 })(globalThis);
